@@ -8,6 +8,14 @@
 
 【安裝相依套件】
     pip install streamlit opencv-python-headless numpy pandas pillow openpyxl
+    （要用 AI 語意分割再加裝）pip install torch transformers
+
+【植被辨識方法】
+    預設使用 AI 語意分割模型 SegFormer（Xie et al., 2021），以 ADE20K 資料集（Zhou et al., 2017）
+    預訓練權重辨識「樹木 tree、草地 grass、植物 plant、花 flower、棕櫚 palm」等植被類別。
+    模型依形狀、紋理與語意判斷，因此開花的樹（粉紅櫻花、黃色風鈴木）與彩葉草等非綠色植物
+    也會被歸為植被。另保留傳統 HSV／ExG 顏色法供比較。
+    模型第一次使用時會自動從 HuggingFace 下載（B0 約 15 MB、B2 約 110 MB），之後使用快取。
 
 【啟動方式】
     python -m streamlit run app.py
@@ -51,6 +59,26 @@ ARUCO_DICT_CANDIDATES = {
 
 MAX_SIDE_PX = 2400          # 照片長邊超過這個像素會先縮小再分析（比例尺從縮小後的照片量，不影響面積換算）
 UNCLASSIFIED_STATION = "未分類"
+
+# AI 語意分割（SegFormer，ADE20K 150 類）
+SEG_MODELS = {
+    "SegFormer-B0（速度快，約 15 MB）": "nvidia/segformer-b0-finetuned-ade-512-512",
+    "SegFormer-B2（較準確，約 110 MB，較慢）": "nvidia/segformer-b2-finetuned-ade-512-512",
+}
+VEG_CLASSES = {          # ADE20K 類別英文名稱 → 中文說明
+    "tree": "樹木（tree）",
+    "plant": "植物／灌木／盆栽植物（plant）",
+    "flower": "花（flower）",
+    "grass": "草地（grass）",
+    "palm": "棕櫚（palm）",
+}
+METHOD_AI = "AI 語意分割（推薦，可辨識花與彩葉植物）"
+METHOD_AI_HSV = "AI 語意分割 ∪ HSV 綠色（兩者聯集）"
+METHOD_HSV = "HSV 色彩閾值"
+METHOD_EXG = "Excess Green Index (ExG)"
+ACTION_AI_ADD = "新增植被（區域內用 AI 植被機率、較低門檻補抓，適合漏掉的花或彩葉）"
+IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
 
 # ----------------------------------------------------------------------------
@@ -121,22 +149,86 @@ def scan_photo_ids(file_bytes):
 # ----------------------------------------------------------------------------
 # 綠色遮罩與面積
 # ----------------------------------------------------------------------------
+def ai_available():
+    try:
+        import torch  # noqa: F401
+        import transformers  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+@st.cache_resource(show_spinner="載入 AI 模型中（第一次使用會自動下載，請稍候）…")
+def load_seg_model(model_id):
+    """載入 SegFormer 模型，並建立「類別名稱 → 類別編號」對照。"""
+    import torch
+    from transformers import SegformerForSemanticSegmentation
+    torch.set_num_threads(max(1, os.cpu_count() or 1))
+    model = SegformerForSemanticSegmentation.from_pretrained(model_id).eval()
+    name_to_id = {}
+    for idx, label in model.config.id2label.items():
+        name = str(label).split(",")[0].strip().lower()
+        name_to_id.setdefault(name, int(idx))
+    return model, name_to_id
+
+
+@st.cache_data(show_spinner=False, max_entries=500)
+def seg_veg_prob(bgr, model_id, classes, infer_side):
+    """
+    以 SegFormer 推論，回傳「植被機率圖」（低解析度 float16，0～1）。
+    植被機率 = 選取的植被類別（tree、plant、flower…）softmax 機率加總。
+    """
+    import torch
+    model, name_to_id = load_seg_model(model_id)
+    ids = [name_to_id[c] for c in classes if c in name_to_id]
+    h, w = bgr.shape[:2]
+    scale = min(1.0, infer_side / max(h, w))
+    small = cv2.resize(bgr, (max(int(w * scale), 32), max(int(h * scale), 32)), interpolation=cv2.INTER_AREA)
+    rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    rgb = (rgb - IMAGENET_MEAN) / IMAGENET_STD
+    tensor = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1))).unsqueeze(0)
+    with torch.inference_mode():
+        logits = model(pixel_values=tensor).logits[0]          # (類別數, h/4, w/4)
+        probs = torch.softmax(logits.float(), dim=0)
+        veg = probs[ids].sum(dim=0) if ids else torch.zeros_like(probs[0])
+    return veg.cpu().numpy().astype(np.float16)
+
+
+def upsample_prob(prob, shape_hw):
+    h, w = shape_hw
+    return cv2.resize(prob.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def hsv_green_mask(bgr, p):
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    return cv2.inRange(
+        hsv,
+        np.array([p["h_low"], p["s_low"], p["v_low"]], dtype=np.uint8),
+        np.array([p["h_high"], 255, 255], dtype=np.uint8),
+    )
+
+
 def extract_green_mask(bgr, p):
-    if p["method"] == "HSV 色彩閾值":
-        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(
-            hsv,
-            np.array([p["h_low"], p["s_low"], p["v_low"]], dtype=np.uint8),
-            np.array([p["h_high"], 255, 255], dtype=np.uint8),
-        )
+    """回傳 (遮罩, 植被機率圖或 None)。"""
+    veg_prob = None
+    if p["method"] in (METHOD_AI, METHOD_AI_HSV):
+        veg_prob = seg_veg_prob(bgr, p["model_id"], tuple(p["veg_classes"]), p["infer_side"])
+        full = upsample_prob(veg_prob, bgr.shape[:2])
+        mask = np.where(full >= p["ai_threshold"], 255, 0).astype(np.uint8)
+        if p["method"] == METHOD_AI_HSV:
+            mask = np.maximum(mask, hsv_green_mask(bgr, p))
+    elif p["method"] == METHOD_HSV:
+        mask = hsv_green_mask(bgr, p)
     else:
         img = bgr.astype(np.float32)
         exg = 2 * img[:, :, 1] - img[:, :, 2] - img[:, :, 0]   # ExG = 2G - R - B
         exg_norm = cv2.normalize(exg, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
         _, mask = cv2.threshold(exg_norm, p["exg_threshold"], 255, cv2.THRESH_BINARY)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (p["morph_kernel"], p["morph_kernel"]))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-    return cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    if p["morph_kernel"] > 1:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (p["morph_kernel"], p["morph_kernel"]))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    return mask, veg_prob
 
 
 def analyze_photo(bgr, p):
@@ -152,7 +244,7 @@ def analyze_photo(bgr, p):
     elif len(all_ids) > 1:
         note = f"照片中有多個 ArUco（{'、'.join(map(str, all_ids))}），以第一個（{marker_id}）為準"
 
-    mask = extract_green_mask(bgr, p)
+    mask, veg_prob = extract_green_mask(bgr, p)
     green_px = int(np.count_nonzero(mask))
     area_m2 = green_px / (ppc ** 2) / 10000.0 if ppc else None
 
@@ -161,7 +253,16 @@ def analyze_photo(bgr, p):
         "area_m2": area_m2, "note": note, "thumb": None,
         "mask_png": encode_mask(mask), "auto_mask_png": encode_mask(mask),
         "edited": False, "src": None,
+        "veg_prob": veg_prob, "method_label": method_label(p),
     }
+
+
+def method_label(p):
+    if p["method"] in (METHOD_AI, METHOD_AI_HSV):
+        name = "SegFormer-B0" if "b0" in p["model_id"] else "SegFormer-B2"
+        label = f"{name}（{'/'.join(p['veg_classes'])}，門檻{p['ai_threshold']:.2f}）"
+        return label + " ∪ HSV" if p["method"] == METHOD_AI_HSV else label
+    return p["method"]
 
 
 def encode_mask(mask):
@@ -188,11 +289,14 @@ def render_view(bgr, mask, mode, crop):
     return img
 
 
-def apply_region_edit(mask, bgr, action, box):
+def apply_region_edit(mask, bgr, action, box, veg_prob=None, ai_thr=0.3):
     """在 box=(x0,y0,x1,y1) 範圍內新增／移除綠色遮罩，回傳新遮罩。"""
     x0, y0, x1, y1 = box
     out = mask.copy()
-    if action == "移除綠色（區域內全部清除）":
+    if action == ACTION_AI_ADD and veg_prob is not None:
+        full = upsample_prob(veg_prob, bgr.shape[:2])[y0:y1, x0:x1]
+        out[y0:y1, x0:x1] = np.maximum(out[y0:y1, x0:x1], np.where(full >= ai_thr, 255, 0).astype(np.uint8))
+    elif action == "移除綠色（區域內全部清除）":
         out[y0:y1, x0:x1] = 0
     elif action == "新增綠色（區域內全部算綠色）":
         out[y0:y1, x0:x1] = 255
@@ -226,7 +330,7 @@ def build_tables(results):
             "捷運站": station, "點位編號": r["marker_id"], "檔名": fname,
             "綠視面積(m2)": None if r["area_m2"] is None else round(r["area_m2"], 4),
             "比例尺(px/cm)": None if r["pixels_per_cm"] is None else round(r["pixels_per_cm"], 3),
-            "綠色像素數": r["green_px"],
+            "綠色像素數": r["green_px"], "辨識方法": r.get("method_label", ""),
             "備註": r["note"] if not r.get("edited") else ((r["note"] + "；" if r["note"] else "") + "遮罩已手動修改"),
         })
     if not rows:
@@ -240,7 +344,7 @@ def build_tables(results):
     detail["照片序號"] = detail.groupby(["捷運站", "點位編號"], dropna=False).cumcount() + 1
     detail = detail.drop(columns=["_sort_station", "_sort_file", "_sort_point"]).reset_index(drop=True)
     detail["點位編號"] = detail["點位編號"].astype("Int64")
-    detail = detail[["捷運站", "點位編號", "照片序號", "檔名", "綠視面積(m2)", "比例尺(px/cm)", "綠色像素數", "備註"]]
+    detail = detail[["捷運站", "點位編號", "照片序號", "檔名", "綠視面積(m2)", "比例尺(px/cm)", "綠色像素數", "辨識方法", "備註"]]
 
     usable = detail[detail["點位編號"].notna() & detail["綠視面積(m2)"].notna()]
     summary_rows = []
@@ -339,14 +443,20 @@ def render_mask_editor(results):
     st.image(cv2.cvtColor(view, cv2.COLOR_BGR2RGB), width=1000,
              caption=f"放大 {zoom:g} 倍｜顯示範圍：照片的 {int(100*cw/W)}% × {int(100*ch/H)}%")
 
-    action = st.radio("對橘色框內做什麼", [
+    actions = ([ACTION_AI_ADD] if r.get("veg_prob") is not None else []) + [
         "新增綠色（區域內以較寬鬆的條件找綠色）",
         "新增綠色（區域內全部算綠色）",
         "移除綠色（區域內全部清除）",
-    ], key="act_" + sk, help="多數情況用第一個：只在框內補抓漏掉的綠色，不會把背景硬算進去。")
+    ]
+    action = st.radio("對橘色框內做什麼", actions, key="act_" + sk,
+                      help="新增類的選項只會在框內加，不會動到框外；移除會清掉框內全部遮罩。")
+    ai_thr = 0.3
+    if action == ACTION_AI_ADD:
+        ai_thr = st.slider("框內 AI 植被機率門檻", 0.05, 0.9, 0.3, 0.05, key="aithr_" + sk,
+                           help="越低越容易把框內的東西算成植被。")
     b1, b2, b3, b4 = st.columns(4)
     if b1.button("① 套用到預覽", key="apply_" + sk):
-        work[key] = apply_region_edit(mask, bgr, action, box)
+        work[key] = apply_region_edit(mask, bgr, action, box, r.get("veg_prob"), ai_thr)
         st.rerun()
     if b2.button("↩️ 放棄未儲存修改", key="drop_" + sk, disabled=not pending):
         work.pop(key, None)
@@ -412,22 +522,55 @@ def main():
     st.caption("匯入現場照片（每張都要拍到 ArUco 標記）→ 計算綠視面積 → 匯出 Excel")
 
     # ---------------- 分析參數 ----------------
-    with st.expander("⚙️ 分析參數設定", expanded=False):
+    # ---------------- 植被辨識方法 ----------------
+    has_ai = ai_available()
+    method_options = [METHOD_AI, METHOD_AI_HSV, METHOD_HSV, METHOD_EXG]
+    method = st.radio(
+        "🌳 植被辨識方法", method_options, index=0 if has_ai else 2, horizontal=True,
+        help="AI 語意分割依形狀、紋理與語意判斷植被，開花的樹與彩葉草也會算進去；"
+             "HSV／ExG 只看顏色，非綠色的植物會漏掉。",
+    )
+    ai_selected = method in (METHOD_AI, METHOD_AI_HSV)
+    if ai_selected and not has_ai:
+        st.error("這台電腦（或雲端）還沒安裝 AI 模型需要的套件。請先執行：`pip install torch transformers`，"
+                 "雲端則在 requirements.txt 加入 torch 與 transformers。安裝前可先改用 HSV 或 ExG。")
+
+    model_id, veg_classes, ai_threshold, infer_side = list(SEG_MODELS.values())[0], list(VEG_CLASSES), 0.5, 1024
+    if ai_selected:
+        with st.expander("🧠 AI 模型設定", expanded=False):
+            a1, a2 = st.columns(2)
+            with a1:
+                model_name = st.selectbox("模型", list(SEG_MODELS), help="B0 適合雲端；B2 邊界較細緻但每張照片慢數倍。")
+                model_id = SEG_MODELS[model_name]
+                veg_classes = st.multiselect(
+                    "計入植被的類別（ADE20K）", list(VEG_CLASSES), default=list(VEG_CLASSES),
+                    format_func=lambda c: VEG_CLASSES[c],
+                    help="花盆（pot）、地面等不在清單內的類別不會被計入。")
+            with a2:
+                ai_threshold = st.slider("植被機率門檻", 0.1, 0.9, 0.5, 0.05,
+                                         help="像素屬於植被類別的機率 ≥ 門檻才計入。調低＝抓得較多，調高＝較保守。")
+                infer_side = st.select_slider("推論解析度（照片長邊）", [512, 768, 1024, 1280, 1536], value=1024,
+                                              help="越大越能抓到細小枝葉，但越慢、越吃記憶體。雲端建議 ≤1024。")
+            st.caption("模型：SegFormer（Xie et al., 2021, NeurIPS），ADE20K 預訓練權重（Zhou et al., 2017, CVPR）。"
+                       "第一次使用會自動下載模型，之後會使用快取。")
+        if not veg_classes:
+            st.warning("至少要選一個植被類別。")
+
+    with st.expander("⚙️ 其他分析參數", expanded=False):
         c1, c2 = st.columns(2)
         with c1:
             marker_len_cm = st.number_input(
                 "ArUco 標記實際邊長（公分）", min_value=1.0, max_value=100.0, value=20.0, step=0.5,
                 help="用來換算比例尺（每公分有幾個像素）。")
-            method = st.radio("綠色遮罩演算法", ["HSV 色彩閾值", "Excess Green Index (ExG)"],
-                              help="HSV 用色相/飽和度/明度篩選綠色；ExG 用 2G-R-B 指數，對光線變化較不敏感。")
-            morph_kernel = st.slider("去雜訊核大小", 1, 15, 5, step=2,
+            morph_kernel = st.slider("去雜訊核大小（1＝不處理）", 1, 15, 3 if ai_selected else 5, step=2,
                                      help="數值越大越能去掉小雜點，但也可能抹掉細小枝葉。")
+            exg_threshold = st.slider("ExG 閾值（僅 ExG 使用）", 0, 255, 130)
         with c2:
-            h_low = st.slider("Hue 下限（HSV）", 0, 179, 35)
-            h_high = st.slider("Hue 上限（HSV）", 0, 179, 85)
-            s_low = st.slider("Saturation 下限（HSV）", 0, 255, 40)
-            v_low = st.slider("Value 下限（HSV）", 0, 255, 40)
-            exg_threshold = st.slider("ExG 閾值（ExG）", 0, 255, 130)
+            st.caption("HSV 參數（HSV 與「AI ∪ HSV」使用）")
+            h_low = st.slider("Hue 下限", 0, 179, 35)
+            h_high = st.slider("Hue 上限", 0, 179, 85)
+            s_low = st.slider("Saturation 下限", 0, 255, 40)
+            v_low = st.slider("Value 下限", 0, 255, 40)
         manual_scale = st.number_input(
             "備用手動比例尺（像素/公分，0＝不啟用）", min_value=0.0, value=0.0, step=0.1,
             help="只在照片沒偵測到 ArUco 時使用；沒有 ArUco 的照片無法判斷點位編號，不會計入點位彙總。")
@@ -437,7 +580,9 @@ def main():
         "marker_len_cm": marker_len_cm, "method": method, "morph_kernel": morph_kernel,
         "h_low": h_low, "h_high": h_high, "s_low": s_low, "v_low": v_low,
         "exg_threshold": exg_threshold, "manual_scale": manual_scale,
+        "model_id": model_id, "veg_classes": veg_classes, "ai_threshold": ai_threshold, "infer_side": infer_side,
     }
+    analysis_blocked = ai_selected and (not has_ai or not veg_classes)
 
     # ---------------- 匯入照片 ----------------
     st.header("📥 匯入照片")
@@ -476,7 +621,7 @@ def main():
             column_config={"捷運站": st.column_config.TextColumn("捷運站（可修改）")},
         )
 
-        if st.button("🚀 計算綠視面積", type="primary"):
+        if st.button("🚀 計算綠視面積", type="primary", disabled=analysis_blocked):
             progress = st.progress(0.0, text="分析中…")
             kept = 0
             for i, f in enumerate(files):
@@ -493,7 +638,15 @@ def main():
                         "note": "照片讀取失敗", "thumb": None,
                     }
                 else:
-                    res = analyze_photo(bgr, params)
+                    try:
+                        res = analyze_photo(bgr, params)
+                    except Exception as exc:  # 多半是模型下載失敗或記憶體不足
+                        progress.empty()
+                        st.error(f"分析 {f.name} 時發生錯誤：{type(exc).__name__}: {exc}")
+                        if ai_selected:
+                            st.info("若是第一次使用 AI 模型，請確認網路可連到 huggingface.co；"
+                                    "雲端若記憶體不足，請改用 B0 或把推論解析度調低。")
+                        st.stop()
                     res["src"] = file_bytes[f.name]
                     st.session_state.results[(station, f.name)] = res
                 progress.progress((i + 1) / len(files), text=f"分析中… {i + 1}/{len(files)}")
