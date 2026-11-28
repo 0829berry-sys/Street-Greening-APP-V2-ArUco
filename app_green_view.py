@@ -208,6 +208,17 @@ def hsv_green_mask(bgr, p):
     )
 
 
+def color_region_mask(bgr, thr):
+    """
+    「有顏色的區域」：R、G、B 三通道最大值與最小值的差 > thr。
+    飽和度調為 0 的區域 R=G=B（差值≈0，JPEG 壓縮雜訊約 0～5），會被排除。
+    """
+    spread = bgr.max(axis=2).astype(np.int16) - bgr.min(axis=2).astype(np.int16)
+    mask = np.where(spread > thr, 255, 0).astype(np.uint8)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    return cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)   # 去掉灰色區零星的壓縮雜點
+
+
 def extract_green_mask(bgr, p):
     """回傳 (遮罩, 植被機率圖或 None)。"""
     veg_prob = None
@@ -228,6 +239,8 @@ def extract_green_mask(bgr, p):
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (p["morph_kernel"], p["morph_kernel"]))
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    if p.get("color_only"):
+        mask = np.minimum(mask, color_region_mask(bgr, p["color_thr"]))   # 只保留有顏色的研究範圍
     return mask, veg_prob
 
 
@@ -254,6 +267,8 @@ def analyze_photo(bgr, p):
         "mask_png": encode_mask(mask), "auto_mask_png": encode_mask(mask),
         "edited": False, "src": None,
         "veg_prob": veg_prob, "method_label": method_label(p),
+        "auto_veg_prob": veg_prob, "auto_method_label": method_label(p),
+        "color_thr": p["color_thr"] if p.get("color_only") else None,
     }
 
 
@@ -261,8 +276,12 @@ def method_label(p):
     if p["method"] in (METHOD_AI, METHOD_AI_HSV):
         name = "SegFormer-B0" if "b0" in p["model_id"] else "SegFormer-B2"
         label = f"{name}（{'/'.join(p['veg_classes'])}，門檻{p['ai_threshold']:.2f}）"
-        return label + " ∪ HSV" if p["method"] == METHOD_AI_HSV else label
-    return p["method"]
+        label = label + " ∪ HSV" if p["method"] == METHOD_AI_HSV else label
+    else:
+        label = p["method"]
+    if p.get("color_only"):
+        label += f"｜僅有色區域(>{p['color_thr']})"
+    return label
 
 
 def encode_mask(mask):
@@ -274,11 +293,16 @@ def decode_mask(png_bytes):
     return cv2.imdecode(np.frombuffer(png_bytes, np.uint8), cv2.IMREAD_GRAYSCALE)
 
 
-def render_view(bgr, mask, mode, crop):
-    """依顯示方式與裁切範圍產生要顯示的 RGB 影像。crop=(x0,y0,x1,y1)。"""
+def render_view(bgr, mask, mode, crop, color_thr=None):
+    """依顯示方式與裁切範圍產生要顯示的影像（BGR）。crop=(x0,y0,x1,y1)。"""
     x0, y0, x1, y1 = crop
     img = bgr[y0:y1, x0:x1].copy()
     m = mask[y0:y1, x0:x1]
+    if mode == "研究範圍（有顏色區域）":
+        color = color_region_mask(img, 12 if color_thr is None else color_thr)
+        over = img.copy()
+        over[color == 0] = (120, 40, 0)
+        return cv2.addWeighted(img, 0.5, over, 0.5, 0)
     if mode == "半透明填色":
         over = img.copy()
         over[m > 0] = (0, 255, 0)
@@ -289,8 +313,17 @@ def render_view(bgr, mask, mode, crop):
     return img
 
 
-def apply_region_edit(mask, bgr, action, box, veg_prob=None, ai_thr=0.3):
-    """在 box=(x0,y0,x1,y1) 範圍內新增／移除綠色遮罩，回傳新遮罩。"""
+def apply_region_edit(mask, bgr, action, box, veg_prob=None, ai_thr=0.3, color_thr=None):
+    """在 box=(x0,y0,x1,y1) 範圍內新增／移除綠色遮罩，回傳新遮罩。color_thr 不是 None 時，新增只限有顏色的區域。"""
+    out = _apply_region_edit(mask, bgr, action, box, veg_prob, ai_thr)
+    if color_thr is not None and not action.startswith("移除"):
+        x0, y0, x1, y1 = box
+        color = color_region_mask(bgr[y0:y1, x0:x1], color_thr)
+        out[y0:y1, x0:x1] = np.where(color > 0, out[y0:y1, x0:x1], mask[y0:y1, x0:x1])
+    return out
+
+
+def _apply_region_edit(mask, bgr, action, box, veg_prob=None, ai_thr=0.3):
     x0, y0, x1, y1 = box
     out = mask.copy()
     if action == ACTION_AI_ADD and veg_prob is not None:
@@ -331,7 +364,7 @@ def build_tables(results):
             "綠視面積(m2)": None if r["area_m2"] is None else round(r["area_m2"], 4),
             "比例尺(px/cm)": None if r["pixels_per_cm"] is None else round(r["pixels_per_cm"], 3),
             "綠色像素數": r["green_px"], "辨識方法": r.get("method_label", ""),
-            "備註": r["note"] if not r.get("edited") else ((r["note"] + "；" if r["note"] else "") + "遮罩已手動修改"),
+            "備註": r["note"] if not r.get("edited") else ((r["note"] + "；" if r["note"] else "") + r.get("edit_note", "遮罩已手動修改")),
         })
     if not rows:
         return pd.DataFrame(), pd.DataFrame()
@@ -381,11 +414,12 @@ def build_excel_bytes(summary, detail):
 # ----------------------------------------------------------------------------
 # 主程式
 # ----------------------------------------------------------------------------
-def render_mask_editor(results):
+def render_mask_editor(results, params, has_ai):
     """單張照片放大檢查、區域新增／移除綠色遮罩，並明確儲存回數據。"""
     if st.session_state.get("save_msg"):
         st.success(st.session_state.pop("save_msg"))
     work = st.session_state.setdefault("work_masks", {})
+    work_meta = st.session_state.setdefault("work_meta", {})   # 預覽中的重新辨識資訊（方法、機率圖、修改種類）
 
     keys = sorted([k for k, r in results.items() if r.get("mask_png") is not None and r.get("src")],
                   key=lambda k: (natural_sort_key(k[0]), natural_sort_key(k[1])))
@@ -410,6 +444,53 @@ def render_mask_editor(results):
     saved_mask = decode_mask(r["mask_png"])
     mask = work.get(key, saved_mask)
     pending = key in work
+    meta = work_meta.get(key, {})
+    cur_veg = meta.get("veg_prob", r.get("veg_prob"))
+    cur_label = meta.get("method_label", r.get("method_label", ""))
+    cur_color_thr = meta.get("color_thr", r.get("color_thr"))
+    st.caption(f"目前遮罩的辨識方法：{cur_label}" + ("（預覽中，尚未儲存）" if "method_label" in meta else ""))
+
+    # ---- 單張重新辨識 ----
+    with st.container(border=True):
+        st.markdown("**🔁 這張照片改用其他模型／設定重新辨識**（結果先進預覽，滿意再按「② 儲存並更新數據」）")
+        opts = [METHOD_AI, METHOD_AI_HSV, METHOD_HSV, METHOD_EXG]
+        g1, g2, g3 = st.columns(3)
+        rm = g1.selectbox("辨識方法", opts, index=opts.index(params["method"]), key="rm_" + sk)
+        r_ai = rm in (METHOD_AI, METHOD_AI_HSV)
+        model_names = list(SEG_MODELS)
+        cur_model_name = next((n for n, v in SEG_MODELS.items() if v == params["model_id"]), model_names[0])
+        rmodel = g2.selectbox("AI 模型", model_names, index=model_names.index(cur_model_name),
+                              key="rmodel_" + sk, disabled=not r_ai)
+        rside = g3.select_slider("推論解析度（精細度）", [512, 768, 1024, 1280, 1536, 2048],
+                                 value=params["infer_side"], key="rside_" + sk, disabled=not r_ai,
+                                 help="越大邊界越精細、細枝葉越容易抓到，但越慢。")
+        g4, g5, g6 = st.columns(3)
+        rthr = g4.slider("植被機率門檻", 0.1, 0.9, float(params["ai_threshold"]), 0.05,
+                         key="rthr_" + sk, disabled=not r_ai, help="調低＝抓得較多；調高＝較保守。")
+        rclasses = g5.multiselect("植被類別", list(VEG_CLASSES), default=params["veg_classes"] or list(VEG_CLASSES),
+                                  format_func=lambda c: VEG_CLASSES[c], key="rcls_" + sk, disabled=not r_ai)
+        rkernel = g6.slider("去雜訊核大小（1＝不處理）", 1, 15, int(params["morph_kernel"]), step=2, key="rk_" + sk)
+        g7, g8 = st.columns([1, 2])
+        rcolor = g7.checkbox("只辨識有顏色的區域", value=params["color_only"], key="rco_" + sk)
+        rcthr = g8.slider("「有顏色」判定值", 3, 40, int(params["color_thr"]), key="rct_" + sk, disabled=not rcolor)
+        blocked = r_ai and (not has_ai or not rclasses)
+        if r_ai and not has_ai:
+            st.error("尚未安裝 AI 套件（torch、transformers），只能選 HSV 或 ExG。")
+        if st.button("🔁 用這組設定重新辨識（預覽）", key="rerun_" + sk, disabled=blocked):
+            p2 = dict(params, method=rm, model_id=SEG_MODELS[rmodel], infer_side=rside, ai_threshold=rthr,
+                      veg_classes=rclasses, morph_kernel=rkernel, color_only=rcolor, color_thr=rcthr)
+            try:
+                with st.spinner("重新辨識中…"):
+                    new = analyze_photo(bgr, p2)
+            except Exception as exc:
+                st.error(f"重新辨識失敗：{type(exc).__name__}: {exc}")
+            else:
+                work[key] = decode_mask(new["mask_png"])
+                work_meta[key] = {"veg_prob": new["veg_prob"], "method_label": new["method_label"],
+                                  "color_thr": new["color_thr"], "rerun": True, "manual": False}
+                st.rerun()
+        if meta.get("manual"):
+            st.caption("⚠️ 注意：重新辨識會蓋掉這張照片目前預覽中的手動框選修改。")
 
     # ---- 縮放 ----
     c1, c2, c3 = st.columns(3)
@@ -421,8 +502,9 @@ def render_mask_editor(results):
     y0 = int(min(max(cy / 100 * H - ch / 2, 0), H - ch))
     crop = (x0, y0, x0 + cw, y0 + ch)
 
-    mode = st.radio("顯示方式", ["半透明填色", "僅輪廓", "原圖"], horizontal=True, key="mode_" + sk,
-                    help="「僅輪廓」會用洋紅線框出被算進去的範圍，方便看清楚邊界；「原圖」用來對照實際植物。")
+    mode = st.radio("顯示方式", ["半透明填色", "僅輪廓", "原圖", "研究範圍（有顏色區域）"], horizontal=True, key="mode_" + sk,
+                    help="「僅輪廓」用洋紅線框出被算進去的範圍；「原圖」用來對照實際植物；"
+                         "「研究範圍」會把被判定為灰階（不計入）的區域蓋上深藍色。")
 
     # ---- 編輯區域 ----
     st.markdown("**框選要修改的區域**（座標是相對於下方放大畫面的百分比，橘色框即為選取範圍）")
@@ -433,7 +515,7 @@ def render_mask_editor(results):
     ry0, ry1 = y0 + int(sy[0] / 100 * ch), y0 + int(sy[1] / 100 * ch)
     box = (rx0, ry0, max(rx1, rx0 + 1), max(ry1, ry0 + 1))
 
-    view = render_view(bgr, mask, mode, crop)
+    view = render_view(bgr, mask, mode, crop, cur_color_thr if cur_color_thr is not None else params["color_thr"])
     scale = 1000 / view.shape[1]
     view = cv2.resize(view, (1000, max(int(view.shape[0] * scale), 1)),
                       interpolation=cv2.INTER_NEAREST if scale > 1 else cv2.INTER_AREA)
@@ -443,7 +525,7 @@ def render_mask_editor(results):
     st.image(cv2.cvtColor(view, cv2.COLOR_BGR2RGB), width=1000,
              caption=f"放大 {zoom:g} 倍｜顯示範圍：照片的 {int(100*cw/W)}% × {int(100*ch/H)}%")
 
-    actions = ([ACTION_AI_ADD] if r.get("veg_prob") is not None else []) + [
+    actions = ([ACTION_AI_ADD] if cur_veg is not None else []) + [
         "新增綠色（區域內以較寬鬆的條件找綠色）",
         "新增綠色（區域內全部算綠色）",
         "移除綠色（區域內全部清除）",
@@ -456,16 +538,22 @@ def render_mask_editor(results):
                            help="越低越容易把框內的東西算成植被。")
     b1, b2, b3, b4 = st.columns(4)
     if b1.button("① 套用到預覽", key="apply_" + sk):
-        work[key] = apply_region_edit(mask, bgr, action, box, r.get("veg_prob"), ai_thr)
+        work[key] = apply_region_edit(mask, bgr, action, box, cur_veg, ai_thr, cur_color_thr)
+        m = work_meta.setdefault(key, {})
+        m["manual"] = True
         st.rerun()
     if b2.button("↩️ 放棄未儲存修改", key="drop_" + sk, disabled=not pending):
         work.pop(key, None)
+        work_meta.pop(key, None)
         st.rerun()
     if b3.button("🔄 還原為自動辨識", key="reset_" + sk, disabled=not (r.get("edited") or pending)):
         work.pop(key, None)
+        work_meta.pop(key, None)
         new_r = dict(r)
         auto = decode_mask(r["auto_mask_png"])
-        new_r.update(mask_png=r["auto_mask_png"], edited=False, green_px=int(np.count_nonzero(auto)))
+        new_r.update(mask_png=r["auto_mask_png"], edited=False, green_px=int(np.count_nonzero(auto)),
+                     veg_prob=r.get("auto_veg_prob", r.get("veg_prob")),
+                     method_label=r.get("auto_method_label", r.get("method_label", "")), edit_note="")
         new_r["area_m2"] = None if not r["pixels_per_cm"] else new_r["green_px"] / r["pixels_per_cm"] ** 2 / 10000.0
         results[key] = new_r
         st.session_state.save_msg = f"✅ 已還原：{key[1]} 的遮罩回到自動辨識結果，數據已更新。"
@@ -486,7 +574,7 @@ def render_mask_editor(results):
     if pending:
         st.warning("⚠️ 這張照片有「尚未儲存」的遮罩修改，表格與 Excel 還是舊數據。按下方按鈕才會真的更新。")
     elif r.get("edited"):
-        st.info("✏️ 這張照片的遮罩已手動修改並儲存，表格與 Excel 使用的是修改後的數據。")
+        st.info(f"✏️ 這張照片已修改並儲存（{r.get('edit_note', '遮罩已手動修改')}），表格與 Excel 使用的是修改後的數據。")
     else:
         st.caption("此照片使用自動辨識結果。")
 
@@ -494,9 +582,17 @@ def render_mask_editor(results):
         old_area = r["area_m2"]
         old_total = point_total(results, key[0], r["marker_id"])
         new_r = dict(r)
-        new_r.update(mask_png=encode_mask(mask), edited=True, green_px=cur_px, area_m2=to_m2(cur_px))
+        parts = []
+        if meta.get("rerun"):
+            parts.append("單張重新辨識")
+        if meta.get("manual"):
+            parts.append("手動修改遮罩")
+        new_r.update(mask_png=encode_mask(mask), edited=True, green_px=cur_px, area_m2=to_m2(cur_px),
+                     veg_prob=cur_veg, method_label=cur_label, color_thr=cur_color_thr,
+                     edit_note="、".join(parts) or "遮罩已手動修改")
         results[key] = new_r
         work.pop(key, None)
+        work_meta.pop(key, None)
         new_total = point_total(results, key[0], r["marker_id"])
         fmt = lambda v: "—" if v is None else "%.4f" % v
         msg = "✅ 已更新數據：%s 綠視面積 %s → %s m²" % (key[1], fmt(old_area), fmt(new_r["area_m2"]))
@@ -531,6 +627,11 @@ def main():
              "HSV／ExG 只看顏色，非綠色的植物會漏掉。",
     )
     ai_selected = method in (METHOD_AI, METHOD_AI_HSV)
+    k1, k2 = st.columns([1, 2])
+    color_only = k1.checkbox("只辨識有顏色的區域（避開飽和度調為 0 的範圍）", value=True,
+                             help="你已把非研究範圍的飽和度調成 0（變成灰階），勾選後這些灰色區域一律不計入面積。")
+    color_thr = k2.slider("「有顏色」判定值（RGB 三通道最大差）", 3, 40, 12, disabled=not color_only,
+                          help="灰階像素三通道幾乎相同（差值 0～5）。數值越大，越淡的顏色也會被當成灰色排除。")
     if ai_selected and not has_ai:
         st.error("這台電腦（或雲端）還沒安裝 AI 模型需要的套件。請先執行：`pip install torch transformers`，"
                  "雲端則在 requirements.txt 加入 torch 與 transformers。安裝前可先改用 HSV 或 ExG。")
@@ -581,6 +682,7 @@ def main():
         "h_low": h_low, "h_high": h_high, "s_low": s_low, "v_low": v_low,
         "exg_threshold": exg_threshold, "manual_scale": manual_scale,
         "model_id": model_id, "veg_classes": veg_classes, "ai_threshold": ai_threshold, "infer_side": infer_side,
+        "color_only": color_only, "color_thr": color_thr,
     }
     analysis_blocked = ai_selected and (not has_ai or not veg_classes)
 
@@ -683,7 +785,7 @@ def main():
         )
 
         with st.expander("🖼️ 檢查與修改綠色遮罩", expanded=bool(st.session_state.get("save_msg"))):
-            render_mask_editor(results)
+            render_mask_editor(results, params, has_ai)
 
         if st.button("🗑️ 清除所有結果"):
             st.session_state.results = {}
