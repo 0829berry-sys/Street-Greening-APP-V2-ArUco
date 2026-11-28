@@ -72,10 +72,13 @@ VEG_CLASSES = {          # ADE20K 類別英文名稱 → 中文說明
     "grass": "草地（grass）",
     "palm": "棕櫚（palm）",
 }
-METHOD_AI = "AI 語意分割（推薦，可辨識花與彩葉植物）"
+METHOD_HSV_AI = "HSV 為主＋AI 修正（推薦）"
+METHOD_AI = "AI 語意分割（可辨識花與彩葉植物）"
 METHOD_AI_HSV = "AI 語意分割 ∪ HSV 綠色（兩者聯集）"
 METHOD_HSV = "HSV 色彩閾值"
 METHOD_EXG = "Excess Green Index (ExG)"
+AI_METHODS = (METHOD_HSV_AI, METHOD_AI, METHOD_AI_HSV)
+ALL_METHODS = [METHOD_HSV_AI, METHOD_AI, METHOD_AI_HSV, METHOD_HSV, METHOD_EXG]
 ACTION_AI_ADD = "新增植被（區域內用 AI 植被機率、較低門檻補抓，適合漏掉的花或彩葉）"
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
@@ -222,7 +225,15 @@ def color_region_mask(bgr, thr):
 def extract_green_mask(bgr, p):
     """回傳 (遮罩, 植被機率圖或 None)。"""
     veg_prob = None
-    if p["method"] in (METHOD_AI, METHOD_AI_HSV):
+    if p["method"] == METHOD_HSV_AI:
+        # 1) 先用 HSV 抓綠色  2) AI 很確定是植被（機率 ≥ 補上門檻）→ 補上
+        # 3) AI 很確定不是植被（機率 ≤ 移除門檻）→ 從 HSV 結果拿掉  4) 介於兩者之間 → 維持 HSV 判斷
+        veg_prob = seg_veg_prob(bgr, p["model_id"], tuple(p["veg_classes"]), p["infer_side"])
+        full = upsample_prob(veg_prob, bgr.shape[:2])
+        mask = hsv_green_mask(bgr, p)
+        mask[full >= p["ai_add_thr"]] = 255
+        mask[full <= p["ai_remove_thr"]] = 0
+    elif p["method"] in (METHOD_AI, METHOD_AI_HSV):
         veg_prob = seg_veg_prob(bgr, p["model_id"], tuple(p["veg_classes"]), p["infer_side"])
         full = upsample_prob(veg_prob, bgr.shape[:2])
         mask = np.where(full >= p["ai_threshold"], 255, 0).astype(np.uint8)
@@ -273,7 +284,11 @@ def analyze_photo(bgr, p):
 
 
 def method_label(p):
-    if p["method"] in (METHOD_AI, METHOD_AI_HSV):
+    if p["method"] == METHOD_HSV_AI:
+        name = "SegFormer-B0" if "b0" in p["model_id"] else "SegFormer-B2"
+        label = (f"HSV(H{p['h_low']}-{p['h_high']},S≥{p['s_low']},V≥{p['v_low']})＋{name}修正"
+                 f"（補上≥{p['ai_add_thr']:.2f}、移除≤{p['ai_remove_thr']:.2f}，{'/'.join(p['veg_classes'])}，{p['infer_side']}px）")
+    elif p["method"] in (METHOD_AI, METHOD_AI_HSV):
         name = "SegFormer-B0" if "b0" in p["model_id"] else "SegFormer-B2"
         label = f"{name}（{'/'.join(p['veg_classes'])}，門檻{p['ai_threshold']:.2f}）"
         label = label + " ∪ HSV" if p["method"] == METHOD_AI_HSV else label
@@ -453,10 +468,11 @@ def render_mask_editor(results, params, has_ai):
     # ---- 單張重新辨識 ----
     with st.container(border=True):
         st.markdown("**🔁 這張照片改用其他模型／設定重新辨識**（結果先進預覽，滿意再按「② 儲存並更新數據」）")
-        opts = [METHOD_AI, METHOD_AI_HSV, METHOD_HSV, METHOD_EXG]
+        opts = ALL_METHODS
         g1, g2, g3 = st.columns(3)
         rm = g1.selectbox("辨識方法", opts, index=opts.index(params["method"]), key="rm_" + sk)
-        r_ai = rm in (METHOD_AI, METHOD_AI_HSV)
+        r_ai = rm in AI_METHODS
+        r_mix = rm == METHOD_HSV_AI
         model_names = list(SEG_MODELS)
         cur_model_name = next((n for n, v in SEG_MODELS.items() if v == params["model_id"]), model_names[0])
         rmodel = g2.selectbox("AI 模型", model_names, index=model_names.index(cur_model_name),
@@ -465,8 +481,16 @@ def render_mask_editor(results, params, has_ai):
                                  value=params["infer_side"], key="rside_" + sk, disabled=not r_ai,
                                  help="越大邊界越精細、細枝葉越容易抓到，但越慢。")
         g4, g5, g6 = st.columns(3)
-        rthr = g4.slider("植被機率門檻", 0.1, 0.9, float(params["ai_threshold"]), 0.05,
-                         key="rthr_" + sk, disabled=not r_ai, help="調低＝抓得較多；調高＝較保守。")
+        if r_mix:
+            radd = g4.slider("AI 補上門檻（機率 ≥）", 0.3, 0.99, float(params["ai_add_thr"]), 0.01, key="radd_" + sk,
+                             help="AI 認為是植被的機率高於此值，就補進遮罩（抓回非綠色的花、彩葉）。調高＝補得較少。")
+            rrem = g4.slider("AI 移除門檻（機率 ≤）", 0.0, 0.5, float(params["ai_remove_thr"]), 0.01, key="rrem_" + sk,
+                             help="AI 認為是植被的機率低於此值，就從 HSV 結果拿掉（去掉綠色招牌、綠色地面等）。調低＝拿得較少。")
+            rthr = params["ai_threshold"]
+        else:
+            radd, rrem = params["ai_add_thr"], params["ai_remove_thr"]
+            rthr = g4.slider("植被機率門檻", 0.1, 0.9, float(params["ai_threshold"]), 0.05,
+                             key="rthr_" + sk, disabled=not r_ai, help="調低＝抓得較多；調高＝較保守。")
         rclasses = g5.multiselect("植被類別", list(VEG_CLASSES), default=params["veg_classes"] or list(VEG_CLASSES),
                                   format_func=lambda c: VEG_CLASSES[c], key="rcls_" + sk, disabled=not r_ai)
         rkernel = g6.slider("去雜訊核大小（1＝不處理）", 1, 15, int(params["morph_kernel"]), step=2, key="rk_" + sk)
@@ -478,6 +502,7 @@ def render_mask_editor(results, params, has_ai):
             st.error("尚未安裝 AI 套件（torch、transformers），只能選 HSV 或 ExG。")
         if st.button("🔁 用這組設定重新辨識（預覽）", key="rerun_" + sk, disabled=blocked):
             p2 = dict(params, method=rm, model_id=SEG_MODELS[rmodel], infer_side=rside, ai_threshold=rthr,
+                      ai_add_thr=radd, ai_remove_thr=min(rrem, radd - 0.01),
                       veg_classes=rclasses, morph_kernel=rkernel, color_only=rcolor, color_thr=rcthr)
             try:
                 with st.spinner("重新辨識中…"):
@@ -620,13 +645,17 @@ def main():
     # ---------------- 分析參數 ----------------
     # ---------------- 植被辨識方法 ----------------
     has_ai = ai_available()
-    method_options = [METHOD_AI, METHOD_AI_HSV, METHOD_HSV, METHOD_EXG]
+    method_options = ALL_METHODS
     method = st.radio(
-        "🌳 植被辨識方法", method_options, index=0 if has_ai else 2, horizontal=True,
-        help="AI 語意分割依形狀、紋理與語意判斷植被，開花的樹與彩葉草也會算進去；"
-             "HSV／ExG 只看顏色，非綠色的植物會漏掉。",
+        "🌳 植被辨識方法", method_options, index=0 if has_ai else 3, horizontal=True,
+        help="【HSV 為主＋AI 修正】先用 HSV 抓綠色，再用 AI：很確定是植被的地方補上（花、彩葉），"
+             "很確定不是植被的地方拿掉（綠色招牌、地面），其餘維持 HSV 結果。\n\n"
+             "【AI 語意分割】只看 AI；【聯集】HSV 或 AI 任一判定就算；HSV／ExG 只看顏色。",
     )
-    ai_selected = method in (METHOD_AI, METHOD_AI_HSV)
+    ai_selected = method in AI_METHODS
+    if method == METHOD_HSV_AI:
+        st.caption("流程：① HSV 抓綠色 → ② AI 植被機率 ≥ 補上門檻的區域補上 → ③ AI 植被機率 ≤ 移除門檻的區域拿掉 "
+                   "→ ④ 介於兩門檻之間維持 HSV 判斷 → ⑤ 扣除灰階（非研究範圍）區域。門檻在「🧠 AI 模型設定」調整。")
     k1, k2 = st.columns([1, 2])
     color_only = k1.checkbox("只辨識有顏色的區域（避開飽和度調為 0 的範圍）", value=True,
                              help="你已把非研究範圍的飽和度調成 0（變成灰階），勾選後這些灰色區域一律不計入面積。")
@@ -637,6 +666,7 @@ def main():
                  "雲端則在 requirements.txt 加入 torch 與 transformers。安裝前可先改用 HSV 或 ExG。")
 
     model_id, veg_classes, ai_threshold, infer_side = list(SEG_MODELS.values())[0], list(VEG_CLASSES), 0.5, 1024
+    ai_add_thr, ai_remove_thr = 0.8, 0.2
     if ai_selected:
         with st.expander("🧠 AI 模型設定", expanded=False):
             a1, a2 = st.columns(2)
@@ -648,8 +678,16 @@ def main():
                     format_func=lambda c: VEG_CLASSES[c],
                     help="花盆（pot）、地面等不在清單內的類別不會被計入。")
             with a2:
-                ai_threshold = st.slider("植被機率門檻", 0.1, 0.9, 0.5, 0.05,
-                                         help="像素屬於植被類別的機率 ≥ 門檻才計入。調低＝抓得較多，調高＝較保守。")
+                if method == METHOD_HSV_AI:
+                    ai_add_thr = st.slider("AI 補上門檻（機率 ≥）", 0.3, 0.99, 0.8, 0.01,
+                                           help="AI 認為是植被的機率高於此值才補進來。調高＝只補非常確定的地方，誤判較少。")
+                    ai_remove_thr = st.slider("AI 移除門檻（機率 ≤）", 0.0, 0.5, 0.2, 0.01,
+                                              help="AI 認為是植被的機率低於此值，就把 HSV 抓到的綠色拿掉。調低＝只拿掉非常確定不是植物的地方。")
+                    if ai_remove_thr >= ai_add_thr:
+                        ai_remove_thr = ai_add_thr - 0.01
+                else:
+                    ai_threshold = st.slider("植被機率門檻", 0.1, 0.9, 0.5, 0.05,
+                                             help="像素屬於植被類別的機率 ≥ 門檻才計入。調低＝抓得較多，調高＝較保守。")
                 infer_side = st.select_slider("推論解析度（照片長邊）", [512, 768, 1024, 1280, 1536], value=1024,
                                               help="越大越能抓到細小枝葉，但越慢、越吃記憶體。雲端建議 ≤1024。")
             st.caption("模型：SegFormer（Xie et al., 2021, NeurIPS），ADE20K 預訓練權重（Zhou et al., 2017, CVPR）。"
@@ -682,6 +720,7 @@ def main():
         "h_low": h_low, "h_high": h_high, "s_low": s_low, "v_low": v_low,
         "exg_threshold": exg_threshold, "manual_scale": manual_scale,
         "model_id": model_id, "veg_classes": veg_classes, "ai_threshold": ai_threshold, "infer_side": infer_side,
+        "ai_add_thr": ai_add_thr, "ai_remove_thr": ai_remove_thr,
         "color_only": color_only, "color_thr": color_thr,
     }
     analysis_blocked = ai_selected and (not has_ai or not veg_classes)
