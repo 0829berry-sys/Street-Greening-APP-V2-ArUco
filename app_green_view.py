@@ -156,17 +156,59 @@ def analyze_photo(bgr, p):
     green_px = int(np.count_nonzero(mask))
     area_m2 = green_px / (ppc ** 2) / 10000.0 if ppc else None
 
-    overlay = bgr.copy()
-    overlay[mask > 0] = (0, 255, 0)
-    blend = cv2.addWeighted(bgr, 0.55, overlay, 0.45, 0)
-    thumb_w = 420
-    h, w = blend.shape[:2]
-    thumb = cv2.cvtColor(cv2.resize(blend, (thumb_w, max(int(h * thumb_w / w), 1))), cv2.COLOR_BGR2RGB)
-
     return {
         "marker_id": marker_id, "pixels_per_cm": ppc, "green_px": green_px,
-        "area_m2": area_m2, "note": note, "thumb": thumb,
+        "area_m2": area_m2, "note": note, "thumb": None,
+        "mask_png": encode_mask(mask), "auto_mask_png": encode_mask(mask),
+        "edited": False, "src": None,
     }
+
+
+def encode_mask(mask):
+    ok, buf = cv2.imencode(".png", mask)
+    return buf.tobytes()
+
+
+def decode_mask(png_bytes):
+    return cv2.imdecode(np.frombuffer(png_bytes, np.uint8), cv2.IMREAD_GRAYSCALE)
+
+
+def render_view(bgr, mask, mode, crop):
+    """依顯示方式與裁切範圍產生要顯示的 RGB 影像。crop=(x0,y0,x1,y1)。"""
+    x0, y0, x1, y1 = crop
+    img = bgr[y0:y1, x0:x1].copy()
+    m = mask[y0:y1, x0:x1]
+    if mode == "半透明填色":
+        over = img.copy()
+        over[m > 0] = (0, 255, 0)
+        img = cv2.addWeighted(img, 0.55, over, 0.45, 0)
+    elif mode == "僅輪廓":
+        cnts, _ = cv2.findContours((m > 0).astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(img, cnts, -1, (255, 0, 255), 2)
+    return img
+
+
+def apply_region_edit(mask, bgr, action, box):
+    """在 box=(x0,y0,x1,y1) 範圍內新增／移除綠色遮罩，回傳新遮罩。"""
+    x0, y0, x1, y1 = box
+    out = mask.copy()
+    if action == "移除綠色（區域內全部清除）":
+        out[y0:y1, x0:x1] = 0
+    elif action == "新增綠色（區域內全部算綠色）":
+        out[y0:y1, x0:x1] = 255
+    else:  # 新增綠色（區域內以較寬鬆的條件找綠色）
+        hsv = cv2.cvtColor(bgr[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+        loose = cv2.inRange(hsv, np.array([25, 20, 20], np.uint8), np.array([95, 255, 255], np.uint8))
+        out[y0:y1, x0:x1] = np.maximum(out[y0:y1, x0:x1], loose)
+    return out
+
+
+def point_total(results, station, marker_id):
+    if marker_id is None:
+        return None
+    vals = [r["area_m2"] for (st_, _), r in results.items()
+            if st_ == station and r["marker_id"] == marker_id and r["area_m2"] is not None]
+    return float(sum(vals)) if vals else None
 
 
 # ----------------------------------------------------------------------------
@@ -184,7 +226,8 @@ def build_tables(results):
             "捷運站": station, "點位編號": r["marker_id"], "檔名": fname,
             "綠視面積(m2)": None if r["area_m2"] is None else round(r["area_m2"], 4),
             "比例尺(px/cm)": None if r["pixels_per_cm"] is None else round(r["pixels_per_cm"], 3),
-            "綠色像素數": r["green_px"], "備註": r["note"],
+            "綠色像素數": r["green_px"],
+            "備註": r["note"] if not r.get("edited") else ((r["note"] + "；" if r["note"] else "") + "遮罩已手動修改"),
         })
     if not rows:
         return pd.DataFrame(), pd.DataFrame()
@@ -234,6 +277,131 @@ def build_excel_bytes(summary, detail):
 # ----------------------------------------------------------------------------
 # 主程式
 # ----------------------------------------------------------------------------
+def render_mask_editor(results):
+    """單張照片放大檢查、區域新增／移除綠色遮罩，並明確儲存回數據。"""
+    if st.session_state.get("save_msg"):
+        st.success(st.session_state.pop("save_msg"))
+    work = st.session_state.setdefault("work_masks", {})
+
+    keys = sorted([k for k, r in results.items() if r.get("mask_png") is not None and r.get("src")],
+                  key=lambda k: (natural_sort_key(k[0]), natural_sort_key(k[1])))
+    if not keys:
+        st.info("目前沒有可檢查的照片。")
+        return
+
+    def label(k):
+        r = results[k]
+        area = "" if r["area_m2"] is None else f"{r['area_m2']:.4f} m²"
+        tags = ("｜✏️已修改並儲存" if r.get("edited") else "") + ("｜⚠️有未儲存修改" if k in work else "")
+        return f"{k[0]}｜{k[1]}｜{area}{tags}"
+
+    key = st.selectbox("選擇要檢查的照片", keys, format_func=label)
+    r = results[key]
+    sk = str(abs(hash(key)))
+    bgr = decode_image(r["src"])
+    if bgr is None:
+        st.error("這張照片無法讀取。")
+        return
+    H, W = bgr.shape[:2]
+    saved_mask = decode_mask(r["mask_png"])
+    mask = work.get(key, saved_mask)
+    pending = key in work
+
+    # ---- 縮放 ----
+    c1, c2, c3 = st.columns(3)
+    zoom = c1.slider("放大倍率", 1.0, 8.0, 1.0, 0.5, key="zoom_" + sk)
+    cx = c2.slider("檢視中心 左右位置（%）", 0, 100, 50, key="cx_" + sk, help="往右拉＝畫面移向照片右側")
+    cy = c3.slider("檢視中心 上下位置（%）", 0, 100, 50, key="cy_" + sk, help="往右拉＝畫面移向照片下方")
+    cw, ch = int(W / zoom), int(H / zoom)
+    x0 = int(min(max(cx / 100 * W - cw / 2, 0), W - cw))
+    y0 = int(min(max(cy / 100 * H - ch / 2, 0), H - ch))
+    crop = (x0, y0, x0 + cw, y0 + ch)
+
+    mode = st.radio("顯示方式", ["半透明填色", "僅輪廓", "原圖"], horizontal=True, key="mode_" + sk,
+                    help="「僅輪廓」會用洋紅線框出被算進去的範圍，方便看清楚邊界；「原圖」用來對照實際植物。")
+
+    # ---- 編輯區域 ----
+    st.markdown("**框選要修改的區域**（座標是相對於下方放大畫面的百分比，橘色框即為選取範圍）")
+    e1, e2 = st.columns(2)
+    sx = e1.slider("左右範圍（%）", 0, 100, (30, 70), key="sx_" + sk)
+    sy = e2.slider("上下範圍（%）", 0, 100, (30, 70), key="sy_" + sk)
+    rx0, rx1 = x0 + int(sx[0] / 100 * cw), x0 + int(sx[1] / 100 * cw)
+    ry0, ry1 = y0 + int(sy[0] / 100 * ch), y0 + int(sy[1] / 100 * ch)
+    box = (rx0, ry0, max(rx1, rx0 + 1), max(ry1, ry0 + 1))
+
+    view = render_view(bgr, mask, mode, crop)
+    scale = 1000 / view.shape[1]
+    view = cv2.resize(view, (1000, max(int(view.shape[0] * scale), 1)),
+                      interpolation=cv2.INTER_NEAREST if scale > 1 else cv2.INTER_AREA)
+    bx0, bx1 = int(sx[0] / 100 * 1000), int(sx[1] / 100 * 1000)
+    by0, by1 = int(sy[0] / 100 * view.shape[0]), int(sy[1] / 100 * view.shape[0])
+    cv2.rectangle(view, (bx0, by0), (bx1, by1), (255, 140, 0), 3)
+    st.image(cv2.cvtColor(view, cv2.COLOR_BGR2RGB), width=1000,
+             caption=f"放大 {zoom:g} 倍｜顯示範圍：照片的 {int(100*cw/W)}% × {int(100*ch/H)}%")
+
+    action = st.radio("對橘色框內做什麼", [
+        "新增綠色（區域內以較寬鬆的條件找綠色）",
+        "新增綠色（區域內全部算綠色）",
+        "移除綠色（區域內全部清除）",
+    ], key="act_" + sk, help="多數情況用第一個：只在框內補抓漏掉的綠色，不會把背景硬算進去。")
+    b1, b2, b3, b4 = st.columns(4)
+    if b1.button("① 套用到預覽", key="apply_" + sk):
+        work[key] = apply_region_edit(mask, bgr, action, box)
+        st.rerun()
+    if b2.button("↩️ 放棄未儲存修改", key="drop_" + sk, disabled=not pending):
+        work.pop(key, None)
+        st.rerun()
+    if b3.button("🔄 還原為自動辨識", key="reset_" + sk, disabled=not (r.get("edited") or pending)):
+        work.pop(key, None)
+        new_r = dict(r)
+        auto = decode_mask(r["auto_mask_png"])
+        new_r.update(mask_png=r["auto_mask_png"], edited=False, green_px=int(np.count_nonzero(auto)))
+        new_r["area_m2"] = None if not r["pixels_per_cm"] else new_r["green_px"] / r["pixels_per_cm"] ** 2 / 10000.0
+        results[key] = new_r
+        st.session_state.save_msg = f"✅ 已還原：{key[1]} 的遮罩回到自動辨識結果，數據已更新。"
+        st.rerun()
+
+    # ---- 數值對照與儲存 ----
+    cur_px = int(np.count_nonzero(mask))
+    ppc = r["pixels_per_cm"]
+    to_m2 = (lambda px: None if not ppc else px / ppc ** 2 / 10000.0)
+    saved_px = r["green_px"]
+    m1, m2 = st.columns(2)
+    m1.metric("目前數據（已儲存）", "—" if r["area_m2"] is None else f"{r['area_m2']:.4f} m²", f"{saved_px:,} 像素", delta_color="off")
+    prev_area = to_m2(cur_px)
+    m2.metric("預覽中的遮罩（尚未儲存）" if pending else "預覽中的遮罩（與數據一致）",
+              "—" if prev_area is None else f"{prev_area:.4f} m²",
+              None if prev_area is None or r["area_m2"] is None else f"{prev_area - r['area_m2']:+.4f} m²",
+              delta_color="off")
+    if pending:
+        st.warning("⚠️ 這張照片有「尚未儲存」的遮罩修改，表格與 Excel 還是舊數據。按下方按鈕才會真的更新。")
+    elif r.get("edited"):
+        st.info("✏️ 這張照片的遮罩已手動修改並儲存，表格與 Excel 使用的是修改後的數據。")
+    else:
+        st.caption("此照片使用自動辨識結果。")
+
+    if b4.button("② 儲存並更新數據", type="primary", key="save_" + sk, disabled=not pending):
+        old_area = r["area_m2"]
+        old_total = point_total(results, key[0], r["marker_id"])
+        new_r = dict(r)
+        new_r.update(mask_png=encode_mask(mask), edited=True, green_px=cur_px, area_m2=to_m2(cur_px))
+        results[key] = new_r
+        work.pop(key, None)
+        new_total = point_total(results, key[0], r["marker_id"])
+        fmt = lambda v: "—" if v is None else "%.4f" % v
+        msg = "✅ 已更新數據：%s 綠視面積 %s → %s m²" % (key[1], fmt(old_area), fmt(new_r["area_m2"]))
+        if new_total is not None:
+            msg += "；點位 %s 總和 %s → %s m²" % (r["marker_id"], fmt(old_total), fmt(new_total))
+        msg += "。上方「點位彙總」與匯出的 Excel 都已使用新數值。"
+        st.session_state.save_msg = msg
+        st.toast("遮罩修改已儲存並更新到數據", icon="✅")
+        st.rerun()
+
+    others = [k for k in work if k != key]
+    if others:
+        st.warning("另外還有未儲存修改的照片：" + "、".join(f"{k[1]}" for k in others))
+
+
 def main():
     if "results" not in st.session_state:
         st.session_state.results = {}
@@ -310,8 +478,14 @@ def main():
 
         if st.button("🚀 計算綠視面積", type="primary"):
             progress = st.progress(0.0, text="分析中…")
+            kept = 0
             for i, f in enumerate(files):
                 station = str(edited.loc[i, "捷運站"]).strip() or UNCLASSIFIED_STATION
+                old = st.session_state.results.get((station, f.name))
+                if old is not None and old.get("edited"):
+                    kept += 1          # 已手動修改過的遮罩不被覆蓋
+                    progress.progress((i + 1) / len(files), text=f"分析中… {i + 1}/{len(files)}")
+                    continue
                 bgr = decode_image(file_bytes[f.name])
                 if bgr is None:
                     st.session_state.results[(station, f.name)] = {
@@ -319,10 +493,14 @@ def main():
                         "note": "照片讀取失敗", "thumb": None,
                     }
                 else:
-                    st.session_state.results[(station, f.name)] = analyze_photo(bgr, params)
+                    res = analyze_photo(bgr, params)
+                    res["src"] = file_bytes[f.name]
+                    st.session_state.results[(station, f.name)] = res
                 progress.progress((i + 1) / len(files), text=f"分析中… {i + 1}/{len(files)}")
             progress.empty()
-            st.success(f"已分析 {len(files)} 張照片。")
+            st.success(f"已分析 {len(files) - kept} 張照片。")
+            if kept:
+                st.info(f"有 {kept} 張照片的遮罩先前已手動修改，這次重新計算時保留你的修改（要還原請到遮罩檢查區按「還原為自動辨識」）。")
 
     # ---------------- 結果 ----------------
     results = st.session_state.results
@@ -351,12 +529,8 @@ def main():
             type="primary",
         )
 
-        with st.expander("🖼️ 檢查綠色遮罩（綠色＝被算進面積的範圍）", expanded=False):
-            cols = st.columns(3)
-            for i, ((station, fname), r) in enumerate(sorted(results.items(), key=lambda kv: (natural_sort_key(kv[0][0]), natural_sort_key(kv[0][1])))):
-                if r["thumb"] is not None:
-                    with cols[i % 3]:
-                        st.image(r["thumb"], caption=f"{station}｜{fname}｜{'' if r['area_m2'] is None else round(r['area_m2'], 4)} m²", width=420)
+        with st.expander("🖼️ 檢查與修改綠色遮罩", expanded=bool(st.session_state.get("save_msg"))):
+            render_mask_editor(results)
 
         if st.button("🗑️ 清除所有結果"):
             st.session_state.results = {}
